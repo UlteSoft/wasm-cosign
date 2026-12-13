@@ -2,7 +2,7 @@
 // Trust policy and rollback storage belong to the trusted operating-system user,
 // never to a downloader. See documents/security/wsea.md for the wire contract.
 #pragma once
-#if __has_include(<uwvm2/utils/allocator/fast_io_strict/object.h>) && \
+#if !defined(UWVM_WSEA_EXTERNAL_ADAPTER) && __has_include(<uwvm2/utils/allocator/fast_io_strict/object.h>) && \
     __has_include(<uwvm2/utils/container/standard.h>) && \
     __has_include(<uwvm2/utils/container/shared.h>)
 #define UWVM_WSEA_HAS_UWVM_CONTAINERS 1
@@ -294,12 +294,16 @@ namespace uwvm2::utils::security::wsea
             return mask!=0;
         }
         inline constexpr ::std::size_t max_signatures{8};
+		struct detached_binding { compat::string digest, path; };
         struct rule
         {
             compat::string id, abi, signer;
             ::std::uint64_t version{}, epoch{}, capabilities{};
             ::std::uint64_t algorithms{1}; // ES256 only unless explicitly configured
             compat::vector<compat::string> additional_signers;
+			compat::string delivery_digest;
+			compat::vector<compat::string> evidence_digests;
+			compat::vector<detached_binding> detached;
             ::std::uint64_t threshold{1};
             bool threshold_set{};
             bool accepts(::std::string_view pin) const noexcept
@@ -349,7 +353,19 @@ namespace uwvm2::utils::security::wsea
                     for(auto const& old : p->rules) { if(old.id==r.id) { return deny("POL_002", "Duplicate module authorization"); } }
                     p->rules.push_back(::std::move(r)); continue;
                 }
-                else if(key=="module_signer" || key=="module_threshold")
+                else if(key=="module_detached")
+				{
+					auto values{split(value,'|')};
+					if(values.size()!=3 || !hex_digest(values[1]) || !path_text(values[2]) || values[2].empty() || values[2].front()!='/')
+					{ return deny("POL_002","Invalid detached attachment binding"); }
+					rule* selected{};
+					for(auto& r : p->rules) { if(r.id==values[0]) { selected=&r; break; } }
+					if(!selected || selected->detached.size()>=max_signatures) { return deny("POL_002","Unknown module or excessive detached attachments"); }
+					for(auto const& old : selected->detached) { if(old.digest==values[1] || old.path==values[2]) { return deny("POL_002","Duplicate detached attachment"); } }
+					selected->detached.push_back({compat::string{values[1]},compat::string{values[2]}});
+					continue;
+				}
+                else if(key=="module_signer" || key=="module_threshold" || key=="module_delivery" || key=="module_evidence")
                 {
                     auto values{split(value,'|')};
                     if(values.size()!=2) { return deny("POL_002","Malformed multi-signature policy"); }
@@ -362,12 +378,23 @@ namespace uwvm2::utils::security::wsea
                         { return deny("POL_002","Invalid, duplicate or excessive authorized signer"); }
                         selected->additional_signers.emplace_back(values[1]);
                     }
-                    else
+                    else if(key=="module_threshold")
                     {
                         if(selected->threshold_set || !number(values[1],selected->threshold) || selected->threshold==0 || selected->threshold>max_signatures)
                         { return deny("POL_002","Invalid or duplicate signature threshold"); }
                         selected->threshold_set=true;
                     }
+					else if(key=="module_delivery")
+					{
+						if(!hex_digest(values[1]) || !selected->delivery_digest.empty()) { return deny("POL_002","Invalid or duplicate delivery digest"); }
+						selected->delivery_digest=values[1];
+					}
+					else
+					{
+						if(!hex_digest(values[1]) || selected->evidence_digests.size()>=max_signatures) { return deny("POL_002","Invalid or excessive evidence digest"); }
+						for(auto const& old : selected->evidence_digests) { if(old==values[1]) { return deny("POL_002","Duplicate evidence digest"); } }
+						selected->evidence_digests.emplace_back(values[1]);
+					}
                     continue;
                 }
                 else { return deny("POL_002", "Unknown policy field"); }
@@ -376,7 +403,13 @@ namespace uwvm2::utils::security::wsea
             }
             if(fields!=31 || p->rules.empty()) { return deny("POL_002", "Incomplete policy"); }
             for(auto const& r : p->rules)
-            { if(r.threshold>1+r.additional_signers.size()) { return deny("POL_002","Signature threshold exceeds distinct authorized keys"); } }
+            {
+                if(r.threshold>1+r.additional_signers.size()) { return deny("POL_002","Signature threshold exceeds distinct authorized keys"); }
+                if(r.delivery_digest.empty()!=r.evidence_digests.empty() || (!r.delivery_digest.empty() && r.evidence_digests.size()<r.threshold))
+                { return deny("POL_002","Delivery and complete evidence bindings are required together"); }
+				if(!r.detached.empty() && r.detached.size()!=r.evidence_digests.size())
+				{ return deny("POL_002","Detached attachment bindings do not match evidence"); }
+            }
             auto root{protected_open(p->root_path,false)};
             if(!root || !read_fd(root.value,4194304,p->root_pem)) { return deny("CERT_001", "Trust root is not OS-protected"); }
             auto joined{text}; joined += p->root_pem; digest d{};
@@ -465,6 +498,28 @@ namespace uwvm2::utils::security::wsea
             return false;
         }
         struct signature_evidence { ::std::string_view cose, certificates, crls; };
+		inline bool evidence_digest(signature_evidence const& evidence, digest& out)
+		{
+			// The domain separator and unsigned big-endian lengths match the
+			// signing tool's WSEA-evidence-1 framing exactly.
+			compat::string framed{"WSEA-evidence-1",15};
+			framed.push_back('\0');
+			for(auto field : {evidence.cose,evidence.certificates,evidence.crls})
+			{
+				auto n{static_cast<::std::uint64_t>(field.size())};
+				for(int shift{56}; shift>=0; shift-=8) { framed.push_back(static_cast<char>(n>>shift)); }
+				framed.append(field.data(),field.size());
+			}
+			return hash(framed.data(),framed.size(),out);
+		}
+		inline bool decode_detached(::std::string_view payload, signature_evidence& entry) noexcept
+		{
+			cbor input{payload}; ::std::uint64_t count{},version{};
+			return payload.size()<=max_embedded_evidence && input.head(4,count) && count==4 && input.head(0,version) && version==1 &&
+				input.string(2,entry.cose) && !entry.cose.empty() && entry.cose.size()<=65536 &&
+				input.string(2,entry.certificates) && !entry.certificates.empty() && entry.certificates.size()<=4194304 &&
+				input.string(2,entry.crls) && !entry.crls.empty() && entry.crls.size()<=4194304 && input.bytes.empty();
+		}
         struct embedded_evidence
         {
             ::std::string_view prefix, payload, cose, certificates, crls;
@@ -1258,14 +1313,16 @@ namespace uwvm2::utils::security::wsea
         ::std::uint64_t version_{}, epoch_{}, verified_at_{}, valid_until_{};
         compat::string id_;
         compat::string path_, expected_id_;
+		compat::vector<detail::detached_binding> detached_;
         ::std::shared_ptr<detail::policy const> policy_;
         verified_module(::std::byte const* bytes, ::std::size_t size, detail::digest digest, detail::digest manifest_digest,
                         compat::string algorithm, ::std::uint64_t caps, compat::string path, compat::string expected_id,
                         compat::string id, ::std::uint64_t version, ::std::uint64_t epoch, ::std::uint64_t now, ::std::uint64_t valid_until,
-                        ::std::shared_ptr<detail::policy const> policy, compat::vector<compat::string> signers) noexcept
+                        ::std::shared_ptr<detail::policy const> policy, compat::vector<compat::string> signers,
+						compat::vector<detail::detached_binding> detached) noexcept
             : bytes_{bytes},size_{size},digest_{digest},manifest_digest_{manifest_digest},algorithm_{::std::move(algorithm)},signers_{::std::move(signers)},capabilities_{caps},
               version_{version},epoch_{epoch},verified_at_{now},valid_until_{valid_until},id_{::std::move(id)},
-              path_{::std::move(path)},expected_id_{::std::move(expected_id)},policy_{::std::move(policy)} {}
+              path_{::std::move(path)},expected_id_{::std::move(expected_id)},detached_{::std::move(detached)},policy_{::std::move(policy)} {}
         friend result verify_with_policy(::std::shared_ptr<detail::policy const>,::std::string_view,::std::byte const*,::std::size_t,::std::string_view);
     public:
         verified_module(verified_module const&) = delete;
@@ -1282,21 +1339,92 @@ namespace uwvm2::utils::security::wsea
         if(::std::memcmp(bytes,wasm_header,sizeof wasm_header)!=0) { return deny("VM_001","Secure execution requires a version-1 WebAssembly module"); }
         ::std::string_view image{reinterpret_cast<char const*>(bytes),size};
         detail::embedded_evidence evidence;
-        auto extracted{detail::extract_embedded(image,evidence)};
-        if(!extracted) { return extracted; }
+		detail::digest d{}, complete{};
+		if(!detail::hash(image.data(),image.size(),complete)) { return deny("SIG_005","SHA-256 unavailable"); }
+		detail::rule const* protected_rule{};
+		if(!expected_id.empty())
+		{
+			for(auto const& r : p->rules) { if(r.id==expected_id) { protected_rule=&r; break; } }
+		}
+		else
+		{
+			auto full{detail::hex(complete)};
+			for(auto const& r : p->rules) if(!r.delivery_digest.empty() && r.delivery_digest==full)
+			{
+				if(protected_rule) { return deny("POL_002","Ambiguous protected delivery binding"); }
+				protected_rule=&r;
+			}
+		}
+		auto extracted{detail::extract_embedded(image,evidence)};
+		compat::vector<compat::string> detached_bytes;
+		if(protected_rule && !protected_rule->detached.empty())
+		{
+			if(extracted || ::std::strcmp(extracted.code,"SIG_001")!=0) { return deny("SIG_002","Detached mode requires an unsigned Wasm image"); }
+			if(detail::hex(complete)!=protected_rule->delivery_digest) { return deny("SIG_004","Complete module differs from protected delivery"); }
+			evidence.prefix=image;
+			d=complete;
+			detached_bytes.reserve(protected_rule->detached.size());
+			evidence.signatures.reserve(protected_rule->detached.size());
+			for(auto const& attachment : protected_rule->detached)
+			{
+				auto file{detail::protected_open(attachment.path,false)};
+				compat::string content;
+				if(!file || !detail::read_fd(file.value,detail::max_embedded_evidence,content)) { return deny("SIG_002","Detached attachment is unavailable or unprotected"); }
+				detail::digest actual{};
+				if(!detail::hash(content.data(),content.size(),actual) || detail::hex(actual)!=attachment.digest)
+				{ return deny("SIG_004","Detached attachment differs from protected digest"); }
+				detached_bytes.push_back(::std::move(content));
+				detail::signature_evidence entry;
+				if(!detail::decode_detached(detached_bytes.back(),entry)) { return deny("SIG_002","Malformed detached evidence"); }
+				evidence.signatures.push_back(entry);
+			}
+		}
+		else
+		{
+			if(!extracted) { return extracted; }
+			if(!detail::hash_images(image,evidence.prefix.size(),d,complete)) { return deny("SIG_005","SHA-256 unavailable"); }
+		}
+		compat::vector<detail::signature_evidence const*> contributions;
+		if(protected_rule && !protected_rule->delivery_digest.empty())
+		{
+			if(detail::hex(complete)!=protected_rule->delivery_digest) { return deny("SIG_004","Complete module differs from protected delivery"); }
+			::std::array<bool,detail::max_signatures> found{};
+			for(auto const& entry : evidence.signatures)
+			{
+				detail::digest value{};
+				if(!detail::evidence_digest(entry,value)) { return deny("SIG_005","Evidence digest unavailable"); }
+				auto encoded{detail::hex(value)};
+				for(::std::size_t i{}; i<protected_rule->evidence_digests.size(); ++i) if(protected_rule->evidence_digests[i]==encoded)
+				{
+					if(found[i]) { return deny("SIG_002","Duplicate protected contribution"); }
+					found[i]=true; contributions.push_back(&entry); break;
+				}
+			}
+			for(::std::size_t i{}; i<protected_rule->evidence_digests.size(); ++i)
+			{ if(!found[i]) { return deny("SIG_002","Protected contribution missing"); } }
+			if(contributions.empty()) { return deny("POL_002","Protected evidence is empty"); }
+		}
+		else { for(auto const& entry : evidence.signatures) { contributions.push_back(&entry); } }
         detail::manifest m;
-        if(!detail::decode(evidence.cose,m)) { return deny("SIG_002","Unsupported or malformed embedded WSEA v2 COSE_Sign1"); }
+        if(!detail::decode(contributions.front()->cose,m)) { return deny("SIG_002","Unsupported or malformed embedded WSEA v2 COSE_Sign1"); }
         if(!expected_id.empty() && m.id!=expected_id) { return deny("CERT_006","Signed identity does not match the explicitly selected module identity"); }
-        detail::digest d{}, complete{};
-        if(m.size!=evidence.prefix.size() || !detail::hash_images(image,evidence.prefix.size(),d,complete) || CRYPTO_memcmp(d.data(),m.hash.data(),d.size())!=0)
+		if(protected_rule && !protected_rule->delivery_digest.empty() && m.id!=protected_rule->id)
+		{ return deny("CERT_006","Protected evidence identity mismatch"); }
+		if(!protected_rule)
+		{
+			for(auto const& r : p->rules) if(r.id==m.id && !r.delivery_digest.empty())
+			{ return deny("SIG_004","Complete module differs from protected delivery"); }
+		}
+        if(m.size!=evidence.prefix.size() || CRYPTO_memcmp(d.data(),m.hash.data(),d.size())!=0)
         { return deny("SIG_004","Complete WASM prefix SHA-256 does not match the embedded signature"); }
         auto now{::std::time(nullptr)};
         if(now<1577836800 || static_cast<::std::uint64_t>(now)<m.before || static_cast<::std::uint64_t>(now)>=m.after)
         { return deny("POL_004","Trusted OS time is unavailable or outside the manifest validity interval"); }
         auto valid_until{m.after};
         compat::string algorithms;
-        for(auto const& entry : evidence.signatures)
+        for(auto const* selected : contributions)
         {
+			auto const& entry{*selected};
             detail::manifest contribution;
             if(!detail::decode(entry.cose,contribution) || contribution.payload!=m.payload)
             { return deny("SIG_002","Signatures must authenticate the identical manifest"); }
@@ -1324,13 +1452,17 @@ namespace uwvm2::utils::security::wsea
         // Bind the protected algorithm and exact signature as well as payload.
         // Re-signing unchanged payload under another allowed profile requires
         // a fresh receipt, just like replacing any other authenticated evidence.
-        if(!detail::hash(evidence.payload.data(),evidence.payload.size(),manifest_digest)) { return deny("SIG_005","SHA-256 unavailable"); }
+		auto receipt_evidence{protected_rule && !protected_rule->detached.empty() ? m.payload : evidence.payload};
+        if(!detail::hash(receipt_evidence.data(),receipt_evidence.size(),manifest_digest)) { return deny("SIG_005","SHA-256 unavailable"); }
+		auto bound_detached{protected_rule ? protected_rule->detached : compat::vector<detail::detached_binding>{}};
 #if UWVM_WSEA_HAS_UWVM_CONTAINERS
         return {nullptr,nullptr,::std::shared_ptr<verified_module const>{compat::adopt_shared(::uwvm2::utils::allocator::fast_io_strict::object<verified_module>([&](verified_module* uwvm_allocated) { return ::new(static_cast<void*>(uwvm_allocated)) verified_module{bytes,size,complete,manifest_digest,::std::move(algorithms),m.capabilities,
-            detail::normalize(path),compat::string{expected_id},compat::string{m.id},m.version,m.epoch,static_cast<::std::uint64_t>(now),valid_until,::std::move(p),::std::move(m.signers)}; }))}};
+            detail::normalize(path),compat::string{expected_id},compat::string{m.id},m.version,m.epoch,static_cast<::std::uint64_t>(now),valid_until,
+			::std::move(p),::std::move(m.signers),::std::move(bound_detached)}; }))}};
 #else
         return {nullptr,nullptr,::std::shared_ptr<verified_module const>{new verified_module{bytes,size,complete,manifest_digest,::std::move(algorithms),m.capabilities,
-            detail::normalize(path),compat::string{expected_id},compat::string{m.id},m.version,m.epoch,static_cast<::std::uint64_t>(now),valid_until,::std::move(p),::std::move(m.signers)}}};
+            detail::normalize(path),compat::string{expected_id},compat::string{m.id},m.version,m.epoch,static_cast<::std::uint64_t>(now),valid_until,
+			::std::move(p),::std::move(m.signers),::std::move(bound_detached)}}};
 #endif
     }
     inline bool verified_module::matches(::std::byte const* bytes, ::std::size_t size) const noexcept
@@ -1341,6 +1473,14 @@ namespace uwvm2::utils::security::wsea
         // Receipts cannot outlive policy changes, evidence expiry or revocation.
         // New loads read the new policy; an old receipt requires a fresh load.
         if(!detail::load_policy(policy_->config_path,current) || current->fingerprint!=policy_->fingerprint) { return false; }
+		for(auto const& attachment : detached_)
+		{
+			auto file{detail::protected_open(attachment.path,false)};
+			compat::string content;
+			detail::digest actual{};
+			if(!file || !detail::read_fd(file.value,detail::max_embedded_evidence,content) ||
+			   !detail::hash(content.data(),content.size(),actual) || detail::hex(actual)!=attachment.digest) { return false; }
+		}
         auto now{::std::time(nullptr)};
         if(now<0 || static_cast<::std::uint64_t>(now)<verified_at_ || static_cast<::std::uint64_t>(now)>=valid_until_) { return false; }
         detail::manifest admitted; admitted.id=id_; admitted.version=version_; admitted.epoch=epoch_;

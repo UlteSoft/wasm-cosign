@@ -54,4 +54,5 @@ __pycache__/
 /test/wsea/20*/
 /test/wsea/*-20*/
 /release-assets/
+/releases/
 *.log

@@ -30,7 +30,8 @@ func Verify(cose, certificates, crls, roots []byte, pin string, now int64, maxAg
 	runtime.KeepAlive(roots)
 	runtime.KeepAlive(pinBytes)
 	if result.code != nil {
-		return "", 0, fmt.Errorf("%s: %s", C.GoString(result.code), C.GoString(result.message))
+		code := C.GoString(result.code)
+		return "", 0, &Failure{Revoked: code == "CERT_004", TimeInvalid: code == "CERT_003", Message: fmt.Sprintf("%s: %s", code, C.GoString(result.message))}
 	}
 	return C.GoString(&result.signer[0]), uint64(result.valid_until), nil
 }

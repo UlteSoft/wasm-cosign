@@ -20,6 +20,17 @@ image in its private execution receipt. Existing detached-v1 library helpers are
 retained for migration/tests; the secure CLI and embedded VM do not authorize v1
 signatures or fall back to sidecars.
 
+WSEA v2 evidence can instead be transported in separately pinned files when the
+protected policy explicitly lists `module_delivery`, `module_evidence` and
+`module_detached` for the module. `extract-signature signed.wasm --index 0
+--output evidence.wsea` writes one attachment without replacing a file and
+reports the covered, complete-file, attachment and evidence digests. Verify it
+with `verify unsigned.wasm --policy POLICY --module-id ID --detached
+evidence.wsea`; repeat `--detached` for additional contributions. The complete
+delivered Wasm and every listed attachment are fixed by policy. All listed
+evidence must verify, and the threshold counts distinct authorized public keys.
+Unlisted evidence cannot change the fixed delivery or provide an extra vote.
+
 Use `policy-init` / increasing-version `policy-update` for protected local trust.
 `sign input.wasm --policy ... --key ... --certificate ... --crl ... --module-id ...
 --module-version ... --algorithm ... --not-before ... --not-after ...` embeds a

@@ -10,6 +10,7 @@ import sys
 def select(role, language):
     titles = {
         "module": ("选择 WASM 模块", "Select WASM module"),
+        "detached": ("选择分离式签名文件", "Select detached signature file"),
         "policy": ("选择信任策略", "Select trust policy"),
         "key": ("选择私钥", "Select private key"),
         "certificate": ("选择签名证书", "Select signer certificate"),

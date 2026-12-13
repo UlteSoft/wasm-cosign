@@ -5,7 +5,10 @@ package wasmsecure
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -125,6 +128,119 @@ func TestSignatureQuorumCannotBeDowngraded(t *testing.T) {
 	f.p.Modules[f.m.ModuleID] = rule
 	if _, err = VerifyEmbedded(bundle, f.p, f.root, f.now); err == nil || !strings.Contains(err.Error(), "CERT_006") {
 		t.Fatal("untrusted extra signer ignored", err)
+	}
+}
+
+func TestProtectedEvidenceListIgnoresOnlyUnlistedContributions(t *testing.T) {
+	f, list := multiFixture(t, AlgorithmEd25519)
+	garbage := Evidence{Signature: []byte("not a signature"), Certificates: []byte("not a certificate"), CRLs: []byte("not a crl")}
+	complete, err := EmbedAll(f.module, []Evidence{garbage, list[0], list[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyEmbedded(complete, f.p, f.root, f.now); err == nil {
+		t.Fatal("legacy policy ignored an invalid contribution")
+	}
+	rule := f.p.Modules[f.m.ModuleID]
+	digest := sha256.Sum256(complete)
+	rule.DeliverySHA256 = hex.EncodeToString(digest[:])
+	rule.EvidenceSHA256 = []string{EvidenceDigest(list[0]), EvidenceDigest(list[1])}
+	f.p.Modules[f.m.ModuleID] = rule
+	if m, err := VerifyEmbedded(complete, f.p, f.root, f.now); err != nil || len(m.SignerSPKIs) != 2 {
+		t.Fatalf("listed valid signatures: %v, %v", m.SignerSPKIs, err)
+	}
+	encoded, err := f.p.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParsePolicy(encoded)
+	if err != nil || parsed.Modules[f.m.ModuleID].DeliverySHA256 != rule.DeliverySHA256 || len(parsed.Modules[f.m.ModuleID].EvidenceSHA256) != 2 {
+		t.Fatal("protected policy did not round trip", err)
+	}
+	stripped, err := EmbedAll(f.module, []Evidence{garbage, list[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = VerifyEmbedded(stripped, f.p, f.root, f.now); err == nil {
+		t.Fatal("delivery modification bypassed the protected file digest")
+	}
+	digest = sha256.Sum256(stripped)
+	rule.DeliverySHA256 = hex.EncodeToString(digest[:])
+	f.p.Modules[f.m.ModuleID] = rule
+	if _, err = VerifyEmbedded(stripped, f.p, f.root, f.now); err == nil {
+		t.Fatal("a missing listed contribution was accepted")
+	}
+	invalid := list[1]
+	invalid.Signature = bytes.Clone(invalid.Signature)
+	invalid.Signature[len(invalid.Signature)-1] ^= 1
+	bad, err := EmbedAll(f.module, []Evidence{garbage, list[0], invalid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest = sha256.Sum256(bad)
+	rule.DeliverySHA256 = hex.EncodeToString(digest[:])
+	rule.EvidenceSHA256[1] = EvidenceDigest(invalid)
+	f.p.Modules[f.m.ModuleID] = rule
+	if _, err = VerifyEmbedded(bad, f.p, f.root, f.now); err == nil {
+		t.Fatal("an invalid listed contribution was accepted")
+	}
+	same, _ := contribution(t, f, f.key, AlgorithmESP256, 4, f.m)
+	duplicateKey, err := EmbedAll(f.module, []Evidence{list[0], same})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest = sha256.Sum256(duplicateKey)
+	rule.DeliverySHA256 = hex.EncodeToString(digest[:])
+	rule.EvidenceSHA256 = []string{EvidenceDigest(list[0]), EvidenceDigest(same)}
+	f.p.Modules[f.m.ModuleID] = rule
+	if _, err = VerifyEmbedded(duplicateKey, f.p, f.root, f.now); err == nil {
+		t.Fatal("one public key counted twice towards the protected threshold")
+	}
+}
+
+func TestDetachedV2RequiresTheProtectedFileAndEveryListedContribution(t *testing.T) {
+	f, list := multiFixture(t, AlgorithmEd25519)
+	rule := f.p.Modules[f.m.ModuleID]
+	delivery := sha256.Sum256(f.module)
+	rule.DeliverySHA256 = hex.EncodeToString(delivery[:])
+	rule.EvidenceSHA256 = []string{EvidenceDigest(list[0]), EvidenceDigest(list[1])}
+	files := make([][]byte, 0, len(list))
+	for i, entry := range list {
+		data, err := EncodeDetachedEvidence(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, data)
+		hash := sha256.Sum256(data)
+		rule.DetachedAttachments = append(rule.DetachedAttachments, DetachedBinding{SHA256: hex.EncodeToString(hash[:]), Path: fmt.Sprintf("/trust/sig%d", i)})
+	}
+	f.p.Modules[f.m.ModuleID] = rule
+	if m, err := VerifyDetached(f.module, append([][]byte{[]byte("junk")}, files...), f.p, f.root, f.now, f.m.ModuleID); err != nil || len(m.SignerSPKIs) != 2 {
+		t.Fatalf("detached v2 selection: %v, %v", m.SignerSPKIs, err)
+	}
+	changed := append(bytes.Clone(f.module), 0, 1, 0)
+	if _, err := VerifyDetached(changed, files, f.p, f.root, f.now, f.m.ModuleID); err == nil {
+		t.Fatal("changed delivered module accepted")
+	}
+	if _, err := VerifyDetached(f.module, files[:1], f.p, f.root, f.now, f.m.ModuleID); err == nil {
+		t.Fatal("missing listed signature accepted")
+	}
+	if _, err := VerifyDetached(f.module, files, f.p, f.root, f.now, "other.module"); err == nil {
+		t.Fatal("other identity accepted")
+	}
+	invalid := list[1]
+	invalid.Signature = bytes.Clone(invalid.Signature)
+	invalid.Signature[len(invalid.Signature)-1] ^= 1
+	rule.EvidenceSHA256[1] = EvidenceDigest(invalid)
+	bad, err := EncodeDetachedEvidence(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(bad)
+	rule.DetachedAttachments[1].SHA256 = hex.EncodeToString(hash[:])
+	f.p.Modules[f.m.ModuleID] = rule
+	if _, err := VerifyDetached(f.module, [][]byte{files[0], bad}, f.p, f.root, f.now, f.m.ModuleID); err == nil {
+		t.Fatal("forged listed signature accepted")
 	}
 }
 

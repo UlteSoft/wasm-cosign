@@ -25,7 +25,14 @@ type ModuleRule struct {
 	MinEpoch            uint64
 	AllowedCapabilities uint64
 	Algorithms          []Algorithm
+	// When both fields are present, the protected policy explicitly binds the
+	// complete delivered file and every contribution required for that file.
+	DeliverySHA256      string
+	EvidenceSHA256      []string
+	DetachedAttachments []DetachedBinding
 }
+
+type DetachedBinding struct{ SHA256, Path string }
 
 func (r ModuleRule) RequiredSignatures() uint64 {
 	if r.SignatureThreshold == 0 {
@@ -75,7 +82,7 @@ func ParsePolicy(data []byte) (Policy, error) {
 		if !ok || v == "" {
 			return bad("invalid policy field")
 		}
-		if k != "module" && k != "module_signer" && k != "module_threshold" {
+		if k != "module" && k != "module_signer" && k != "module_threshold" && k != "module_delivery" && k != "module_evidence" && k != "module_detached" {
 			if seen[k] {
 				return bad("duplicate policy field")
 			}
@@ -165,6 +172,54 @@ func ParsePolicy(data []byte) (Policy, error) {
 			rule.SignatureThreshold = n
 			thresholds[f[0]] = true
 			p.Modules[f[0]] = rule
+		case "module_delivery", "module_evidence":
+			f := strings.Split(v, "|")
+			if len(f) != 2 || len(f[1]) != 64 || strings.ToLower(f[1]) != f[1] {
+				return bad("invalid protected delivery or evidence digest")
+			}
+			if _, err := hex.DecodeString(f[1]); err != nil {
+				return bad("invalid protected delivery or evidence digest")
+			}
+			rule, ok := p.Modules[f[0]]
+			if !ok {
+				return bad("unknown module in delivery or evidence binding")
+			}
+			if k == "module_delivery" {
+				if rule.DeliverySHA256 != "" {
+					return bad("duplicate delivery binding")
+				}
+				rule.DeliverySHA256 = f[1]
+			} else {
+				if len(rule.EvidenceSHA256) >= MaxSignatures {
+					return bad("too many evidence bindings")
+				}
+				for _, prior := range rule.EvidenceSHA256 {
+					if prior == f[1] {
+						return bad("duplicate evidence binding")
+					}
+				}
+				rule.EvidenceSHA256 = append(rule.EvidenceSHA256, f[1])
+			}
+			p.Modules[f[0]] = rule
+		case "module_detached":
+			f := strings.Split(v, "|")
+			if len(f) != 3 || !cleanSecurityPath(f[2]) || len(f[1]) != 64 || strings.ToLower(f[1]) != f[1] {
+				return bad("invalid detached attachment binding")
+			}
+			if _, err := hex.DecodeString(f[1]); err != nil {
+				return bad("invalid detached attachment digest")
+			}
+			rule, ok := p.Modules[f[0]]
+			if !ok || len(rule.DetachedAttachments) >= MaxSignatures {
+				return bad("unknown module or too many detached attachments")
+			}
+			for _, old := range rule.DetachedAttachments {
+				if old.SHA256 == f[1] || old.Path == f[2] {
+					return bad("duplicate detached attachment")
+				}
+			}
+			rule.DetachedAttachments = append(rule.DetachedAttachments, DetachedBinding{SHA256: f[1], Path: f[2]})
+			p.Modules[f[0]] = rule
 		default:
 			return bad("unknown policy field")
 		}
@@ -183,6 +238,13 @@ func ParsePolicy(data []byte) (Policy, error) {
 	for _, rule := range p.Modules {
 		if rule.RequiredSignatures() > uint64(1+len(rule.AdditionalSPKIs)) {
 			return bad("signature threshold exceeds distinct authorized keys")
+		}
+		if (rule.DeliverySHA256 == "") != (len(rule.EvidenceSHA256) == 0) ||
+			(rule.DeliverySHA256 != "" && uint64(len(rule.EvidenceSHA256)) < rule.RequiredSignatures()) {
+			return bad("delivery and complete evidence bindings are required together")
+		}
+		if len(rule.DetachedAttachments) != 0 && len(rule.DetachedAttachments) != len(rule.EvidenceSHA256) {
+			return bad("detached attachment bindings do not match evidence")
 		}
 	}
 	return p, nil
@@ -243,6 +305,19 @@ func (p Policy) Marshal() ([]byte, error) {
 		}
 		if r.RequiredSignatures() != 1 {
 			b += fmt.Sprintf("module_threshold=%s|%d\n", r.ID, r.RequiredSignatures())
+		}
+		if r.DeliverySHA256 != "" {
+			b += "module_delivery=" + r.ID + "|" + r.DeliverySHA256 + "\n"
+		}
+		evidence := append([]string(nil), r.EvidenceSHA256...)
+		sort.Strings(evidence)
+		for _, item := range evidence {
+			b += "module_evidence=" + r.ID + "|" + item + "\n"
+		}
+		attachments := append([]DetachedBinding(nil), r.DetachedAttachments...)
+		sort.Slice(attachments, func(i, j int) bool { return attachments[i].SHA256 < attachments[j].SHA256 })
+		for _, item := range attachments {
+			b += "module_detached=" + r.ID + "|" + item.SHA256 + "|" + item.Path + "\n"
 		}
 	}
 	_, err := ParsePolicy([]byte(b))

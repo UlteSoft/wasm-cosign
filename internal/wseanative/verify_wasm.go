@@ -73,7 +73,10 @@ func Verify(cose, certificates, crls, roots []byte, pin string, now int64, maxAg
 		binary.LittleEndian.PutUint32(output[i:], get(uint32(i)))
 	}
 	if output[0] != 0 {
-		return "", 0, fmt.Errorf("%s", output[9:n])
+		if output[0] != 1 && output[0] != 2 && output[0] != 3 {
+			return "", 0, errors.New("SIG_005: invalid WASM verifier result category")
+		}
+		return "", 0, &Failure{Revoked: output[0] == 2, TimeInvalid: output[0] == 3, Message: fmt.Sprintf("%s", output[9:n])}
 	}
 	if n != 73 {
 		return "", 0, errors.New("SIG_005: invalid WASM signer result")

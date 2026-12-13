@@ -6,6 +6,8 @@ package wasmsecurecli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +21,45 @@ import (
 
 func Command() *cobra.Command {
 	c := &cobra.Command{Use: "secure", Short: "Manage embedded WSEA custom-section signatures and offline UWVM trust"}
-	c.AddCommand(signCommand(), verifyCommand(), fetchCommand(), policyCommand(), policyUpdateCommand())
+	c.AddCommand(signCommand(), verifyCommand(), extractCommand(), fetchCommand(), policyCommand(), policyUpdateCommand())
+	return c
+}
+
+func extractCommand() *cobra.Command {
+	var outputPath string
+	var index int
+	c := &cobra.Command{Use: "extract-signature <module>", Short: "Export one detached v2 evidence attachment", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, a []string) error {
+		image, err := wasmsecure.ReadBounded(a[0], 1<<30)
+		if err != nil {
+			return err
+		}
+		core, entries, err := wasmsecure.ExtractAll(image)
+		if err != nil {
+			return err
+		}
+		if index < 0 || index >= len(entries) {
+			return errors.New("signature index is out of range")
+		}
+		attachment, err := wasmsecure.EncodeDetachedEvidence(entries[index])
+		if err != nil {
+			return err
+		}
+		if err := wasmsecure.WriteExclusive(outputPath, attachment, 0600); err != nil {
+			return err
+		}
+		delivered, covered, file := sha256.Sum256(image), sha256.Sum256(core), sha256.Sum256(attachment)
+		return json.NewEncoder(c.OutOrStdout()).Encode(struct {
+			Version          uint32 `json:"version"`
+			Index            int    `json:"index"`
+			SignedFileSHA256 string `json:"signed_file_sha256"`
+			CoveredSHA256    string `json:"covered_sha256"`
+			AttachmentSHA256 string `json:"attachment_sha256"`
+			EvidenceSHA256   string `json:"evidence_sha256"`
+		}{1, index, hex.EncodeToString(delivered[:]), hex.EncodeToString(covered[:]), hex.EncodeToString(file[:]), wasmsecure.EvidenceDigest(entries[index])})
+	}}
+	c.Flags().StringVar(&outputPath, "output", "", "new detached evidence file")
+	c.Flags().IntVar(&index, "index", 0, "zero-based signature contribution")
+	_ = c.MarkFlagRequired("output")
 	return c
 }
 
@@ -61,6 +101,8 @@ func output(c *cobra.Command, m wasmsecure.Manifest) error {
 
 func verifyCommand() *cobra.Command {
 	v := new(verification)
+	var detached []string
+	var expectedID string
 	c := &cobra.Command{Use: "verify <module>", Short: "Verify exact module bytes, pinned signer, X.509 path, fresh CRLs and local rollback state", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, a []string) error {
 		p, pb, roots, e := loadPolicy(v.policy)
 		if e != nil {
@@ -71,7 +113,26 @@ func verifyCommand() *cobra.Command {
 			return e
 		}
 		now := time.Now()
-		m, e := wasmsecure.VerifyEmbedded(module, p, roots, now)
+		var m wasmsecure.Manifest
+		if len(detached) != 0 {
+			if expectedID == "" || len(detached) > wasmsecure.MaxSignatures {
+				return errors.New("detached verification requires a module identity and at most eight attachments")
+			}
+			var attachments [][]byte
+			for _, path := range detached {
+				data, err := wasmsecure.ReadBounded(path, wasmsecure.MaxEmbeddedEvidenceBytes)
+				if err != nil {
+					return err
+				}
+				attachments = append(attachments, data)
+			}
+			m, e = wasmsecure.VerifyDetached(module, attachments, p, roots, now, expectedID)
+		} else {
+			if expectedID != "" {
+				return errors.New("module identity is only accepted with detached verification")
+			}
+			m, e = wasmsecure.VerifyEmbedded(module, p, roots, now)
+		}
 		if e == nil {
 			e = wasmsecure.CheckCurrentState(pb, roots, p, m, now)
 		}
@@ -81,6 +142,8 @@ func verifyCommand() *cobra.Command {
 		return output(c, m)
 	}}
 	v.flags(c, false)
+	c.Flags().StringArrayVar(&detached, "detached", nil, "detached v2 evidence file (repeatable)")
+	c.Flags().StringVar(&expectedID, "module-id", "", "protected module identity for detached evidence")
 	return c
 }
 

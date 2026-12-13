@@ -43,8 +43,8 @@ EXPORT(wsea_put) std::uint32_t wsea_put(std::uint32_t offset, std::uint32_t a,
 EXPORT(wsea_verify) std::uint32_t wsea_verify(std::uint32_t now_lo, std::uint32_t now_hi,
     std::uint32_t age_lo, std::uint32_t age_hi) {
     output.fill(0);
-    auto fail=[](std::string_view message) {
-        output[0]=1;
+    auto fail=[](std::string_view message, unsigned char category=1) {
+        output[0]=category;
         if(message.size()>output.size()-9) { message="SIG_005: oversized verifier diagnostic"; }
         std::memcpy(output.data()+9,message.data(),message.size());
         return static_cast<std::uint32_t>(9+message.size());
@@ -61,7 +61,8 @@ EXPORT(wsea_verify) std::uint32_t wsea_verify(std::uint32_t now_lo, std::uint32_
     if(offset!=logical_size) { return fail("SIG_002: trailing verifier request"); }
     auto result{wsea_verify_evidence(fields[0],fields[1],fields[2],fields[3],fields[4],
         static_cast<std::int64_t>((std::uint64_t(now_hi)<<32)|now_lo), (std::uint64_t(age_hi)<<32)|age_lo)};
-    if(result.code) { return fail(std::string(result.code)+": "+result.message); }
+    if(result.code) { return fail(std::string(result.code)+": "+result.message,
+        std::string_view{result.code}=="CERT_004" ? 2 : std::string_view{result.code}=="CERT_003" ? 3 : 1); }
     for(unsigned i{};i<8;++i) { output[1+i]=result.valid_until>>(8*i); }
     std::memcpy(output.data()+9,result.signer,64); return 73;
 }

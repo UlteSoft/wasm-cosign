@@ -237,7 +237,7 @@ func verifyAlgorithmSignature(name Algorithm, payload, sig []byte, key any) erro
 		return errors.New("SIG_005: signer key does not match the authenticated algorithm profile")
 	}
 	if !p.signatureLength(len(sig)) {
-		return errors.New("SIG_003: invalid signature width")
+		return fmt.Errorf("SIG_003: invalid signature width: %w", errInvalidSignature)
 	}
 	input := signingBytesFor(payload, p)
 	digest := hashMessage(p.hash, input)
@@ -248,12 +248,12 @@ func verifyAlgorithmSignature(name Algorithm, payload, sig []byte, key any) erro
 		r, s := new(big.Int).SetBytes(sig[:p.width]), new(big.Int).SetBytes(sig[p.width:])
 		half := new(big.Int).Rsh(new(big.Int).Set(k.Params().N), 1)
 		if r.Sign() <= 0 || s.Sign() <= 0 || s.Cmp(half) > 0 {
-			return errors.New("SIG_003: noncanonical ECDSA signature")
+			return fmt.Errorf("SIG_003: noncanonical ECDSA signature: %w", errInvalidSignature)
 		}
 		valid = ecdsa.Verify(k, digest, r, s)
 	case 'd':
 		if !canonicalEd25519Signature(sig) {
-			return errors.New("SIG_003: noncanonical or small-order Ed25519 signature")
+			return fmt.Errorf("SIG_003: noncanonical or small-order Ed25519 signature: %w", errInvalidSignature)
 		}
 		valid = ed25519.Verify(key.(ed25519.PublicKey), input, sig)
 	case 'p':
@@ -262,7 +262,7 @@ func verifyAlgorithmSignature(name Algorithm, payload, sig []byte, key any) erro
 		valid = rsa.VerifyPKCS1v15(key.(*rsa.PublicKey), p.hash, digest, sig) == nil
 	}
 	if !valid {
-		return fmt.Errorf("SIG_003: invalid %s digital signature", p.name)
+		return fmt.Errorf("SIG_003: invalid %s digital signature: %w", p.name, errInvalidSignature)
 	}
 	return nil
 }

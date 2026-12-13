@@ -9,8 +9,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"os"
@@ -18,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sigstore/cosign/v3/pkg/wasmsecure"
 )
 
 func TestSecureCLIEndToEnd(t *testing.T) {
@@ -117,6 +122,64 @@ func TestSecureCLIEndToEnd(t *testing.T) {
 	if out, e := run("verify", module, "--policy", policy); e != nil || !strings.Contains(out, "VERIFIED") {
 		t.Fatalf("verify: %s %v", out, e)
 	}
+	attachment := filepath.Join(td, "signature.wsea")
+	out, err := run("extract-signature", module, "--output", attachment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var descriptor struct {
+		CoveredSHA256    string `json:"covered_sha256"`
+		AttachmentSHA256 string `json:"attachment_sha256"`
+		EvidenceSHA256   string `json:"evidence_sha256"`
+	}
+	if err := json.Unmarshal([]byte(out), &descriptor); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(attachment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := wasmsecure.DecodeDetachedEvidence(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	covered, attached := sha256.Sum256(unsigned), sha256.Sum256(data)
+	if descriptor.CoveredSHA256 != hex.EncodeToString(covered[:]) || descriptor.AttachmentSHA256 != hex.EncodeToString(attached[:]) ||
+		descriptor.EvidenceSHA256 != wasmsecure.EvidenceDigest(entry) {
+		t.Fatal("detached evidence digest differs")
+	}
+	if _, err := run("extract-signature", module, "--output", attachment); err == nil {
+		t.Fatal("overwrote existing detached evidence")
+	}
+	policyBytes, err := os.ReadFile(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detachedPolicy, err := wasmsecure.ParsePolicy(policyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := detachedPolicy.Modules["test.module"]
+	rule.DeliverySHA256 = descriptor.CoveredSHA256
+	rule.EvidenceSHA256 = []string{descriptor.EvidenceSHA256}
+	rule.DetachedAttachments = []wasmsecure.DetachedBinding{{SHA256: descriptor.AttachmentSHA256, Path: attachment}}
+	detachedPolicy.Modules["test.module"] = rule
+	policyBytes, err = detachedPolicy.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	detachedPolicyPath := write("detached-policy", "", policyBytes)
+	unsignedPath := write("unsigned.wasm", "", unsigned)
+	if out, err := run("verify", unsignedPath, "--policy", detachedPolicyPath, "--module-id", "test.module", "--detached", attachment); err != nil || !strings.Contains(out, "VERIFIED") {
+		t.Fatalf("detached verification: %s %v", out, err)
+	}
+	tamperedAttachment := append([]byte(nil), data...)
+	tamperedAttachment[len(tamperedAttachment)-1] ^= 1
+	write("signature.wsea", "", tamperedAttachment)
+	if _, err := run("verify", unsignedPath, "--policy", detachedPolicyPath, "--module-id", "test.module", "--detached", attachment); err == nil {
+		t.Fatal("accepted changed detached evidence")
+	}
+	write("signature.wsea", "", data)
 	if _, e = run("policy-init", "--output", filepath.Join(td, "policy2"), "--trust-root", root, "--state-dir", state, "--certificate", cert, "--module-id", "test.module"); e == nil {
 		t.Fatal("reset existing security state")
 	}

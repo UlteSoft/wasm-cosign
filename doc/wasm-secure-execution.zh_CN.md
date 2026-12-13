@@ -15,6 +15,14 @@
 VM 的私有执行凭据还绑定完整最终文件。为历史迁移／测试保留的 detached-v1 辅助代码
 不代表安全 CLI 或嵌入式执行器接受 v1，也不会回退读取 sidecar 文件。
 
+受保护策略显式为模块声明 `module_delivery`、`module_evidence` 和 `module_detached` 时，
+WSEA v2 证据可以作为固定文件单独交付。`extract-signature signed.wasm --index 0
+--output evidence.wsea` 提取一份附件且不覆盖已有文件，并输出覆盖字节、完整文件、附件和
+证据摘要。使用 `verify unsigned.wasm --policy POLICY --module-id ID --detached
+evidence.wsea` 验证；多份证据可重复指定 `--detached`。策略固定完整交付文件与每份列出的
+附件，清单内证据必须全部有效，门槛按不同获授权公钥计算。清单外证据不能改变固定交付内容，
+也不能增加票数。
+
 通过 `policy-init` 和版本严格递增的 `policy-update` 管理本地信任。
 `sign` 原子写入已验证的嵌入签名，`--output` 创建新文件，`--replace-signature`
 显式替换原签名节。`verify` 校验嵌入证据与本地防回退状态。

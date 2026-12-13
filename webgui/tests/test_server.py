@@ -30,6 +30,19 @@ def sign_fields():
 
 
 class Arguments(unittest.TestCase):
+    def test_detached_verification_needs_both_identity_and_bounded_files(self):
+        base = {'module': '/local/module.wasm', 'policy': '/local/policy'}
+        files = ['/local/evidence-' + str(i) for i in range(8)]
+        def verify(extra):
+            return gui.build_argv('/bin/cosign', 'verify', base | extra)
+        argv = verify({'module-id': 'demo', 'detached': files})
+        self.assertIn('--module-id=demo', argv)
+        self.assertEqual([a for a in argv if a.startswith('--detached=')], ['--detached=' + p for p in files])
+        for extra in ({'module-id': 'demo'}, {'detached': files}, {'module-id': 'demo', 'detached': files + files[:1]}):
+            with self.assertRaises(gui.InputError):
+                verify(extra)
+        self.assertEqual(gui.file_role('verify', 'detached'), 'detached')
+
     def test_exact_unsigned_64_bit(self):
         fields = sign_fields() | {'module-version': '18446744073709551615'}
         self.assertIn('--module-version=18446744073709551615', gui.build_argv('/bin/cosign', 'sign', fields))

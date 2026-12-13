@@ -4,6 +4,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "bridge.h"
 #define UWVM_WSEA_OPENSSL 1
+#define UWVM_WSEA_EXTERNAL_ADAPTER 1
 #include "wsea.h"
 
 #ifndef UWVM_WSEA_SUPPORTED

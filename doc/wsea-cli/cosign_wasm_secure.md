@@ -15,6 +15,7 @@ cosign wasm secure [flags]
 ### SEE ALSO
 
 * [cosign wasm](cosign_wasm.md)	 - Manage WSEA WebAssembly modules
+* [cosign wasm secure extract-signature](cosign_wasm_secure_extract-signature.md)	 - Export one detached v2 evidence attachment
 * [cosign wasm secure fetch](cosign_wasm_secure_fetch.md)	 - Download one bounded signed WASM over HTTPS, verify embedded WSEA, then publish without clobbering files
 * [cosign wasm secure policy-init](cosign_wasm_secure_policy-init.md)	 - Bootstrap an OS protected local trust policy and VM rollback state (administrator operation)
 * [cosign wasm secure policy-update](cosign_wasm_secure_policy-update.md)	 - Atomically update a protected policy as its local administrator, preserving VM state

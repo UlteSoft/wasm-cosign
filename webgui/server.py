@@ -40,7 +40,7 @@ SCHEMAS = {
         "append-signature": "bool", "replace-signature": "bool", "allow-partial": "bool",
         "in-place": "bool",
     },
-    "verify": {"module": "path!", "policy": "path!"},
+    "verify": {"module": "path!", "policy": "path!", "detached": "paths", "module-id": "text"},
     "fetch": {"output": "path!", "policy": "path!", "url": "url!"},
     "policy-init": {
         "output": "path!", "trust-root": "path!", "state-dir": "path!", "certificate": "path!",
@@ -57,6 +57,9 @@ SCHEMAS = {
         "max-crl-age-seconds": "uint", "max-module-bytes": "uint",
     },
 }
+
+
+PATH_LIMITS = {"additional-certificate": 7, "detached": 8}
 
 
 class InputError(ValueError):
@@ -114,11 +117,11 @@ def build_argv(binary: str, command: str, fields: dict) -> list[str]:
                 raise InputError(name + ": required.")
             continue
         if kind == "paths":
-            if not isinstance(value, list) or len(value) > 7:
-                raise InputError(name + ": at most seven additional certificate paths.")
+            if not isinstance(value, list) or len(value) > PATH_LIMITS[name]:
+                raise InputError(name + ": too many paths or invalid list.")
             for path in value:
                 if not isinstance(path, str) or not path or len(path) > 4096 or any(ord(c) < 32 for c in path):
-                    raise InputError(name + ": invalid certificate path.")
+                    raise InputError(name + ": invalid file path.")
                 clean_path(path)
             values[name] = value
             continue
@@ -158,6 +161,8 @@ def build_argv(binary: str, command: str, fields: dict) -> list[str]:
             raise InputError("Choose a new output path or explicitly enable in-place signing.")
         if timestamp(values["not-after"]) <= timestamp(values["not-before"]):
             raise InputError("not-after must be later than not-before.")
+    if command == "verify" and bool(values.get("detached")) != bool(values.get("module-id")):
+        raise InputError("Detached verification requires both a module ID and evidence files.")
     if command == "policy-update":
         if values.get("clear-additional-signers") and values.get("additional-certificate"):
             raise InputError("Cannot clear and replace additional signers together.")
@@ -360,7 +365,7 @@ class Application:
                 continue
             many = spec == "paths"
             refs = fields[field] if many else [fields[field]]
-            if not isinstance(refs, list) or len(refs) > 7:
+            if not isinstance(refs, list) or len(refs) > PATH_LIMITS.get(field, 1):
                 raise InputError("INVALID_SELECTION")
             resolved = []
             for ref in refs:
@@ -451,6 +456,8 @@ class Application:
                     manifest = public_manifest(document)
                     public = {"state": "partial" if status == "SIGNED_PARTIAL" else "succeeded",
                               "document": {"status": status, "manifest": manifest}}
+                    if command == "verify" and self.inputs[ident].get("detached"):
+                        public["detached"] = True
                 except (ValueError, KeyError, TypeError, RecursionError):
                     public = {"state": "failed", "error": "INVALID_RESULT"}
             else:
@@ -477,6 +484,9 @@ class Application:
             if job["state"] not in ("succeeded", "partial") or self.active or self.selecting:
                 raise InputError("BUSY")
             original = self.inputs[ident]
+            if original.get("detached"):
+                # Follow-up commands assume the module contains embedded evidence.
+                raise InputError("INVALID_INPUT")
             fields, files = {}, {}
 
             def use(field, path, role):

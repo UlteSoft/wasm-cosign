@@ -9,8 +9,10 @@ cosign wasm secure verify <module> [flags]
 ### Options
 
 ```
-  -h, --help            help for verify
-      --policy string   protected WSEA policy file (required)
+      --detached stringArray   detached v2 evidence file (repeatable)
+  -h, --help                   help for verify
+      --module-id string       protected module identity for detached evidence
+      --policy string          protected WSEA policy file (required)
 ```
 
 ### SEE ALSO

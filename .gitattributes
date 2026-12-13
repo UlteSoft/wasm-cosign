@@ -5,4 +5,7 @@
 doc/cosign*.md linguist-generated=true
 doc/wsea-cli/*.md linguist-generated=true whitespace=-blank-at-eof
 # Keep the authenticated upstream source byte-for-byte, including formatting.
-third_party/openssl/upstream/** linguist-vendored=true -whitespace
+third_party/openssl/upstream/** -text linguist-vendored=true -whitespace
+third_party/openssl/sources.sha256 text eol=lf
+tools/dependencies/build_openssl.py text eol=lf
+internal/wseanative/wsea.h text eol=lf

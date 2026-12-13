@@ -191,21 +191,24 @@ def command(runtime, engine, assets):
         argv += ['--wasip1-single-create', name, '--wasip1-single-enable', name,
                  '--wasip1-single-noinherit-system-environment', name]
         permissions = ['random', 'realtime-clock', 'monotonic-clock', 'environ', 'proc-exit', 'stderr.write']
-        allowed = ['environ_get', 'environ_sizes_get', 'clock_time_get', 'fd_close', 'fd_fdstat_get',
-                   'fd_prestat_get', 'fd_write', 'proc_exit', 'random_get']
-        denied = ['fd_prestat_dir_name', 'path_filestat_get', 'path_open']
         if name == 'wsea_frontend':
             permissions += ['args', 'stdin.read', 'stdout.write', 'stdio.metadata', 'stdio.readiness', 'monotonic-timer']
-            allowed += ['args_get', 'args_sizes_get', 'fd_read', 'poll_oneoff']
-            denied += ['fd_fdstat_set_flags', 'sched_yield']
-        else:
-            denied += ['fd_readdir', 'fd_seek']
-        for api in allowed:
-            argv += ['--wasip1-single-interface', name, api, 'allow']
-        for api in denied:
-            argv += ['--wasip1-single-interface', name, api, 'deny']
         for permission in permissions:
             argv += ['--wasip1-single-grant', name, permission]
+        # UWVM defaults both capability grants and interface exposure to deny.
+        # Expose exactly the imports of the pinned frontend and crypto modules;
+        # filesystem interfaces remain denied and no directories are preopened.
+        allowed = ['environ_get', 'environ_sizes_get', 'clock_time_get', 'fd_write',
+                   'fd_fdstat_get', 'proc_exit', 'random_get']
+        denied = ['fd_close', 'fd_prestat_dir_name', 'path_filestat_get', 'path_open']
+        if name == 'wsea_frontend':
+            allowed += ['args_get', 'args_sizes_get', 'fd_read', 'poll_oneoff', 'fd_prestat_get']
+            denied += ['sched_yield', 'fd_fdstat_set_flags']
+        else:
+            denied += ['fd_prestat_get', 'fd_readdir', 'fd_seek']
+        for exposure, interfaces in (('allow', allowed), ('deny', denied)):
+            for interface in interfaces:
+                argv += ['--wasip1-single-interface', name, interface, exposure]
     return argv + ['--wasm-preload-library', core, 'wsea_crypto', '--run', frontend]
 
 
@@ -219,12 +222,23 @@ def call_sdk(argv, request):
                              env={'PATH': os.defpath, 'TZ': 'UTC'}, timeout=600)
     if len(process.stdout) > 96 << 20:
         raise ValueError('SDK_001: oversized runtime response')
+    # Validate both original JSON documents in the same WSEA frontend. Python
+    # parsing or an exit status alone cannot establish a complete SDK response.
+    envelope = b'{"request":"' + base64.b64encode(raw) + b'","response":"' + base64.b64encode(process.stdout) + b'"}'
+    validation = subprocess.run(argv + ['--validate-exchange'], input=envelope, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={'PATH': os.defpath, 'TZ': 'UTC'}, timeout=600)
+    if validation.returncode != 0 or validation.stdout:
+        raise ValueError('SDK_001: runtime failed without a valid SDK exchange')
     try:
         response = json.loads(process.stdout)
     except (ValueError, UnicodeDecodeError):
         raise ValueError('SDK_001: runtime failed without a valid SDK response') from None
-    if process.returncode != 0 or response.get('status') == 'REJECTED':
-        raise ValueError(response.get('error', 'SDK_001: runtime failed'))
+    if response['status'] == 'REJECTED':
+        if process.returncode != 1:
+            raise ValueError('SDK_001: runtime failed after producing a rejection')
+        raise ValueError(response['error'])
+    if process.returncode != 0:
+        raise ValueError('SDK_001: runtime failed after producing a snapshot')
     if response.get('status') not in ('VERIFIED_SNAPSHOT', 'SIGNED_PARTIAL'):
         raise ValueError('SDK_001: unexpected runtime response')
     return response
@@ -321,6 +335,7 @@ def main():
         # advance it. UWVM alone supplies the separate execution authorization.
         if response['status'] == 'VERIFIED_SNAPSHOT':
             response['status'] = 'VERIFIED'
+        response['schema'] = 'wsea-file-result-1'
         print(json.dumps(response, separators=(',', ':')))
 
 
@@ -328,5 +343,5 @@ if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
-        print(json.dumps({'status': 'REJECTED', 'error': str(e)}), file=sys.stderr)
+        print(json.dumps({'schema': 'wsea-file-result-1', 'status': 'REJECTED', 'error': str(e)}), file=sys.stderr)
         sys.exit(1)
